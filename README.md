@@ -62,11 +62,15 @@ If you would like to contribute a new translation:
 
 </details>
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
 This card is in the default catalog. From Home Assistant 2026.11, find it under **Settings** → **Marketplace**; on earlier versions, in the [Home Assistant Community Store (HACS)](https://hacs.xyz/). The button opens it in whichever of the two your Home Assistant has:
 
 [![Open this repository in the Marketplace or HACS of your Home Assistant instance.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=timmaurice&repository=lovelace-background-graph-entities&category=Dashboard)
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
