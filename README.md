@@ -348,6 +348,8 @@ entities:
         color: '#e74c3c'
 ```
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Development
 
 <details>
@@ -429,6 +431,8 @@ To contribute to the development, you'll need to set up a build environment.
     ```
 
 </details>
+
+<!-- ha-marketplace:exclude-end -->
 
 ---
 
