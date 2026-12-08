@@ -545,6 +545,30 @@ describe('BackgroundGraphEntities', () => {
       expect(history.get('sensor.test')?.raw[0].value).toBe(5);
     });
 
+    it('should keep the valid graphs and not refetch when one entity id is invalid', async () => {
+      // Home Assistant rejects the whole request if one id is unknown and not a valid entity id.
+      (hass.callWS as Mock).mockImplementation(async ({ entity_ids }: { entity_ids: string[] }) => {
+        if (entity_ids.includes('sensor.Bad-Typo')) throw new Error('invalid_entity_ids');
+        return { 'sensor.test': [{ lu: 1_700_000_000, s: '5' }] };
+      });
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      element.hass = hass;
+      element.setConfig({ type: 'custom:background-graph-entities', entities: ['sensor.test', 'sensor.Bad-Typo'] });
+      await element.updateComplete;
+      await new Promise((r) => setTimeout(r, 0));
+      for (let i = 0; i < 3; i++) {
+        element.hass = { ...hass };
+        await element.updateComplete;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      errorSpy.mockRestore();
+
+      const history = (element as unknown as { _history: Map<string, { raw: { value: number }[] }> })._history;
+      expect(historyCalls()).toHaveLength(1);
+      expect(historyCalls()[0][0].entity_ids).toEqual(['sensor.test']);
+      expect(history.get('sensor.test')?.raw[0].value).toBe(5);
+    });
+
     it('should ignore a stale history response that arrives after a newer one', async () => {
       (hass.callWS as Mock).mockResolvedValue({ 'sensor.test': [{ lu: 1_700_000_000, s: '1' }] });
       element.hass = hass;

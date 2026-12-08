@@ -55,6 +55,8 @@ const UNAVAILABLE_KEY = 'component.bge.card.unavailable';
 const UNKNOWN_KEY = 'component.bge.card.unknown';
 // Upper bound for an inferred fraction-digit count handed to Intl.NumberFormat.
 const MAX_FRACTION_DIGITS = 20;
+// Home Assistant's entity-id pattern (`VALID_ENTITY_ID` in homeassistant/core.py).
+const VALID_ENTITY_ID = /^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$/;
 
 // Only `not_configured` reaches this map today. `not_found` is listed but never
 // read - _renderProblemRow branches to Home Assistant's own "Unavailable"
@@ -1287,7 +1289,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     // rows (and `graph_entity` can point rows at a shared series), so the ids are
     // de-duplicated first: a 60-row card used to issue 60 websocket calls for
     // what the recorder answers in one.
-    const entityIds = [...new Set(this._entities.map((conf) => conf.graph_entity || conf.entity).filter(Boolean))];
+    // HA rejects the whole request if one id is neither a known entity nor a valid entity id,
+    // so a typo would blank every graph and, as a failed fetch, retry on every hass update.
+    const entityIds = [
+      ...new Set(this._entities.map((conf) => conf.graph_entity || conf.entity).filter(Boolean)),
+    ].filter((id) => this.hass?.states?.[id] || VALID_ENTITY_ID.test(id));
     const seq = ++this._historyRequestSeq;
     const history = await this._fetchHistory(entityIds);
     // A response that arrives after a newer request was started belongs to an
