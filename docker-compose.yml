@@ -1,6 +1,6 @@
 services:
   homeassistant:
-    image: homeassistant/home-assistant:2026.11.3
+    image: homeassistant/home-assistant:2026.12.0
     container_name: ha-background-graph-entities-test
     ports:
       - '8127:8123'
