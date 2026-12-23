@@ -754,6 +754,52 @@ describe('BackgroundGraphEntities', () => {
       expect(hass.callService).toHaveBeenCalledWith('homeassistant', 'toggle', { entity_id: 'switch.test' });
     });
 
+    const renderSwitch = async (entityId: string, attributes = {}): Promise<HaSwitch | null | undefined> => {
+      hass.states[entityId] = { entity_id: entityId, state: 'off', attributes };
+      element.setConfig({ type: 'custom:background-graph-entities', entities: [entityId] });
+      element.hass = hass;
+      await element.updateComplete;
+      return element.shadowRoot?.querySelector<HaSwitch>('ha-switch');
+    };
+
+    it.each([
+      'alert',
+      'automation',
+      'climate',
+      'fan',
+      'humidifier',
+      'input_boolean',
+      'light',
+      'media_player',
+      'remote',
+      'script',
+      'siren',
+      'switch',
+    ])('should render a toggle for the %s domain', async (domain) => {
+      expect(await renderSwitch(`${domain}.test`)).toBeTruthy();
+    });
+
+    it.each(['binary_sensor', 'calendar', 'schedule', 'sensor', 'update', 'water_heater'])(
+      'should render the state as text for the %s domain, which cannot be toggled',
+      async (domain) => {
+        expect(await renderSwitch(`${domain}.test`)).toBeNull();
+        expect(element.shadowRoot?.querySelector('.primary-value')?.textContent).toBe('off');
+      },
+    );
+
+    it('should render a toggle for a group only when a member can be toggled', async () => {
+      expect(await renderSwitch('group.windows', { entity_id: ['binary_sensor.a', 'binary_sensor.b'] })).toBeNull();
+      expect(await renderSwitch('group.lamps', { entity_id: ['binary_sensor.a', 'light.b'] })).toBeTruthy();
+    });
+
+    it('should move the switch back when the service call fails', async () => {
+      (hass.callService as Mock).mockRejectedValue(new Error('not supported'));
+      const toggle = (await renderSwitch('climate.test'))!;
+      toggle.checked = true;
+      toggle.dispatchEvent(new Event('change', { bubbles: true }));
+      await vi.waitFor(() => expect(toggle.checked).toBe(false));
+    });
+
     // Material's switch redispatches an activation click, so one tap reached a click
     // handler twice and toggled the entity on and straight back off 1ms apart.
     it('should not toggle on a click, only on the change it produces', async () => {

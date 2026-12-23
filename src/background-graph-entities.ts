@@ -60,6 +60,33 @@ const MAX_FRACTION_DIGITS = 20;
 // Home Assistant's entity-id pattern (`VALID_ENTITY_ID` in homeassistant/core.py).
 const VALID_ENTITY_ID = /^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$/;
 
+// Domains that can be `on`/`off` and that `homeassistant.toggle` handles. An
+// allow-list, because Home Assistant ignores the call for any other domain
+// (`schedule`, `calendar`, `water_heater`, ...) and the switch would do nothing.
+const TOGGLEABLE_DOMAINS = new Set([
+  'alert',
+  'automation',
+  'climate',
+  'fan',
+  'group',
+  'humidifier',
+  'input_boolean',
+  'light',
+  'media_player',
+  'remote',
+  'script',
+  'siren',
+  'switch',
+]);
+
+/** A group is toggled through its members, so at least one has to support it. */
+function canToggle(entityId: string, stateObj: HassEntity): boolean {
+  const ids = entityId.startsWith('group.')
+    ? ((stateObj.attributes.entity_id as string[] | undefined) ?? [])
+    : [entityId];
+  return ids.some((id) => TOGGLEABLE_DOMAINS.has(id.split('.')[0]));
+}
+
 // Only `not_configured` reaches this map today. `not_found` is listed but never
 // read - _renderProblemRow branches to Home Assistant's own "Unavailable"
 // wording for it, which is what the card has always shown - and `wrong_domain`
@@ -709,9 +736,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     this.dispatchEvent(event);
   }
 
-  private _toggleEntity(entityId: string): void {
-    this.hass.callService('homeassistant', 'toggle', {
-      entity_id: entityId,
+  private _toggleEntity(entityId: string, toggle?: HTMLElement & { checked?: boolean }): void {
+    this.hass.callService('homeassistant', 'toggle', { entity_id: entityId }).catch(() => {
+      // Home Assistant has already shown the error. The state did not change, so
+      // no render moves the switch back.
+      if (toggle) toggle.checked = this.hass.states[entityId]?.state === 'on';
     });
   }
 
@@ -801,8 +830,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     const stateNum = coerceNumber(stateObj.state) ?? NaN;
     let displayValue: string;
     const isBooleanState = stateObj.state === 'on' || stateObj.state === 'off';
-    const domain = entityConfig.entity.split('.')[0];
-    const isToggleable = isBooleanState && !['binary_sensor', 'sensor', 'update'].includes(domain);
+    const isToggleable = isBooleanState && canToggle(entityConfig.entity, stateObj);
     const isTileStyle = this._config.tile_style === true;
     const isActive = isBooleanState && stateObj.state === 'on';
     const autoIconColor = this._getAutoIconColor(entityConfig);
@@ -1020,7 +1048,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
                     @click=${(e: Event) => e.stopPropagation()}
                     @change=${(e: Event) => {
                       e.stopPropagation();
-                      this._toggleEntity(entityConfig.entity);
+                      this._toggleEntity(entityConfig.entity, e.currentTarget as HTMLElement);
                     }}
                   ></ha-switch>
                 </div>

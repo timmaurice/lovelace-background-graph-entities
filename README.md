@@ -37,7 +37,7 @@ The `background-graph-entities` custom component for Home Assistant displays a l
 - **User-Friendly:**
   - **Clickable Entities:** Tap any entity to open its "More Info" dialog.
   - **Smart Formatting:** Automatically formats time-based sensors (e.g., travel time) into a human-readable format.
-  - **Interactive Toggles:** Entities that can be turned on or off (like switches and lights) will display an interactive toggle. Read-only boolean entities (like `binary_sensor` or `sensor`) will safely display their state as text instead of a toggle.
+  - **Interactive Toggles:** Entities that can be turned on or off (like switches and lights) will display an interactive toggle. Read-only on/off entities (like `binary_sensor`, `schedule` or `calendar`) will safely display their state as text instead of a toggle.
   - **Tile Style:** A compact mode that replaces the toggle with an interactive, state-aware icon and provides a cleaner layout.
   - **Separate Graph Data:** Optionally display one entity (like a switch) while graphing the history of another (like its power consumption sensor).
 - **Secondary State Display:** When using a separate `graph_entity`, you can optionally display its current state next to the main entity's state.
