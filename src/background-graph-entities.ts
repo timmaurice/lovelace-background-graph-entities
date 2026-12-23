@@ -167,7 +167,9 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   private _lastSortedEntityIds: string[] = [];
 
   public setConfig(config: BackgroundGraphEntitiesConfig): void {
-    if (!config || !config.entities || !Array.isArray(config.entities) || config.entities.length === 0) {
+    // An empty list item (a stray `-` in YAML) arrives as null.
+    const entities = Array.isArray(config?.entities) ? config.entities.filter(Boolean) : [];
+    if (entities.length === 0) {
       // setConfig can run before `hass` is set, and `localize` needs it.
       throw new Error(
         this.hass
@@ -177,7 +179,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     }
 
     this._config = config;
-    this._entities = config.entities.map((entityConf) =>
+    this._entities = entities.map((entityConf) =>
       typeof entityConf === 'string' ? { entity: entityConf } : entityConf,
     );
 
@@ -727,7 +729,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   }
 
   public getCardSize(): number {
-    return this._config?.entities.length ? this._config.entities.length + 1 : 1;
+    return this._entities.length + 1;
   }
 
   private _openEntityPopup(entityId: string): void {

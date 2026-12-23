@@ -275,6 +275,18 @@ describe('BackgroundGraphEntities', () => {
       );
     });
 
+    it('should skip an empty list item', async () => {
+      element.hass = hass;
+      element.setConfig({ ...config, entities: [null as unknown as string, 'sensor.test'] });
+      await element.updateComplete;
+
+      expect(element.shadowRoot?.querySelectorAll('.entity-row')).toHaveLength(1);
+      expect(element.getCardSize()).toBe(2);
+      expect(() => element.setConfig({ ...config, entities: [null as unknown as string] })).toThrow(
+        'You need to define at least one entity',
+      );
+    });
+
     it('should render an unavailable entity row correctly', async () => {
       // Use a config with an entity that is not in the hass object
       element.setConfig({
