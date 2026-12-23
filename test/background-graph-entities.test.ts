@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi, Mock, beforeAll } from 'vitest';
-import { HomeAssistant, BackgroundGraphEntitiesConfig } from '../src/types';
+import { HomeAssistant, BackgroundGraphEntitiesConfig, EntityConfig } from '../src/types';
 import type { BackgroundGraphEntities as BackgroundGraphEntitiesType } from '../src/background-graph-entities';
 import {
   MAX_DOWNSAMPLE_BUCKETS,
@@ -275,6 +275,18 @@ describe('BackgroundGraphEntities', () => {
       );
     });
 
+    it('should skip an empty list item', async () => {
+      element.hass = hass;
+      element.setConfig({ ...config, entities: [null as unknown as string, 'sensor.test'] });
+      await element.updateComplete;
+
+      expect(element.shadowRoot?.querySelectorAll('.entity-row')).toHaveLength(1);
+      expect(element.getCardSize()).toBe(2);
+      expect(() => element.setConfig({ ...config, entities: [null as unknown as string] })).toThrow(
+        'You need to define at least one entity',
+      );
+    });
+
     it('should render an unavailable entity row correctly', async () => {
       // Use a config with an entity that is not in the hass object
       element.setConfig({
@@ -525,20 +537,24 @@ describe('BackgroundGraphEntities', () => {
       expect(internals._history.get('sensor.test')?.raw[0].value).toBe(5);
     });
 
-    it('should retry a failed first fetch on the next hass update', async () => {
+    it('should retry a failed first fetch after a pause, not on every hass update', async () => {
+      vi.useFakeTimers();
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       (hass.callWS as Mock).mockRejectedValueOnce(new Error('ws down'));
       (hass.callWS as Mock).mockResolvedValue({ 'sensor.test': [{ lu: 1_700_000_000, s: '5' }] });
       element.hass = hass;
       element.setConfig({ type: 'custom:background-graph-entities', entities: ['sensor.test'], update_interval: 0 });
-      await element.updateComplete;
-      await new Promise((r) => setTimeout(r, 0));
-      errorSpy.mockRestore();
+      await vi.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < 10; i++) {
+        hass = { ...hass, states: { 'sensor.test': { ...hass.states['sensor.test'], state: String(i) } } };
+        element.hass = hass;
+        await vi.advanceTimersByTimeAsync(1000);
+      }
       expect(hass.callWS).toHaveBeenCalledTimes(1);
 
-      element.hass = { ...hass };
-      await element.updateComplete;
-      await element.updateComplete;
+      await vi.advanceTimersByTimeAsync(20 * 1000);
+      errorSpy.mockRestore();
+      vi.useRealTimers();
 
       const history = (element as unknown as { _history: Map<string, { raw: { value: number }[] }> })._history;
       expect(hass.callWS).toHaveBeenCalledTimes(2);
@@ -640,6 +656,84 @@ describe('BackgroundGraphEntities', () => {
       await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
       expect((hass.callWS as Mock).mock.calls.length).toBe(before);
     });
+
+    // Home Assistant detaches the same element when the user switches views and
+    // attaches it again later.
+    const mountWithInterval = async (seconds: number) => {
+      element.hass = hass;
+      element.setConfig({ ...config, update_interval: seconds });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hass.callWS).toHaveBeenCalledTimes(1);
+    };
+
+    it('should fetch at once when it comes back after the interval has passed', async () => {
+      await mountWithInterval(15);
+      element.remove();
+      await vi.advanceTimersByTimeAsync(25 * 1000);
+      expect(hass.callWS).toHaveBeenCalledTimes(1);
+
+      document.body.appendChild(element);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hass.callWS).toHaveBeenCalledTimes(2);
+    });
+
+    it('should only wait for the rest of the interval when it comes back earlier', async () => {
+      await mountWithInterval(15);
+      await vi.advanceTimersByTimeAsync(8 * 1000);
+      element.remove();
+      document.body.appendChild(element);
+      await vi.advanceTimersByTimeAsync(6 * 1000);
+      expect(hass.callWS).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(hass.callWS).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('Rendering on hass updates', () => {
+    let renderSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(async () => {
+      for (const id of ['sensor.graph', 'sensor.extra', 'sensor.elsewhere']) {
+        hass.states[id] = { entity_id: id, state: '1', attributes: {} };
+      }
+      element.hass = hass;
+      element.setConfig({
+        type: 'custom:background-graph-entities',
+        entities: [{ entity: 'sensor.test', graph_entity: 'sensor.graph', extra_value_entity: 'sensor.extra' }],
+      });
+      // Let the history response arrive first: it renders too.
+      await vi.waitFor(() => expect((element as unknown as { _history: Map<string, unknown> })._history.size).toBe(1));
+      await element.updateComplete;
+      renderSpy = vi.spyOn(element as unknown as { render: () => TemplateResult }, 'render');
+    });
+
+    const update = async (changes: Partial<HomeAssistant>) => {
+      element.hass = { ...hass, ...changes };
+      await element.updateComplete;
+    };
+    const withState = (id: string) => ({ states: { ...hass.states, [id]: { ...hass.states[id], state: '2' } } });
+
+    it('should not render when only an entity it does not show changed', async () => {
+      await update(withState('sensor.elsewhere'));
+      expect(renderSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(['sensor.test', 'sensor.graph', 'sensor.extra'])('should render when %s changed', async (id) => {
+      await update(withState(id));
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, Partial<HomeAssistant>]>([
+      ['a registry entry', { entities: { 'sensor.test': { entity_id: 'sensor.test', display_precision: 2 } } }],
+      ['the locale', { locale: { language: 'de' } }],
+      ['the loaded translations', { localize: () => 'x' }],
+      ['the theme', { themes: { darkMode: true } }],
+      ['the entity names', { formatEntityName: () => 'x' }],
+    ])('should render when %s changed', async (_name, changes) => {
+      await update(changes);
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Locale-aware durations', () => {
@@ -704,6 +798,52 @@ describe('BackgroundGraphEntities', () => {
       toggle?.dispatchEvent(new Event('change', { bubbles: true }));
 
       expect(hass.callService).toHaveBeenCalledWith('homeassistant', 'toggle', { entity_id: 'switch.test' });
+    });
+
+    const renderSwitch = async (entityId: string, attributes = {}): Promise<HaSwitch | null | undefined> => {
+      hass.states[entityId] = { entity_id: entityId, state: 'off', attributes };
+      element.setConfig({ type: 'custom:background-graph-entities', entities: [entityId] });
+      element.hass = hass;
+      await element.updateComplete;
+      return element.shadowRoot?.querySelector<HaSwitch>('ha-switch');
+    };
+
+    it.each([
+      'alert',
+      'automation',
+      'climate',
+      'fan',
+      'humidifier',
+      'input_boolean',
+      'light',
+      'media_player',
+      'remote',
+      'script',
+      'siren',
+      'switch',
+    ])('should render a toggle for the %s domain', async (domain) => {
+      expect(await renderSwitch(`${domain}.test`)).toBeTruthy();
+    });
+
+    it.each(['binary_sensor', 'calendar', 'schedule', 'sensor', 'update', 'water_heater'])(
+      'should render the state as text for the %s domain, which cannot be toggled',
+      async (domain) => {
+        expect(await renderSwitch(`${domain}.test`)).toBeNull();
+        expect(element.shadowRoot?.querySelector('.primary-value')?.textContent).toBe('off');
+      },
+    );
+
+    it('should render a toggle for a group only when a member can be toggled', async () => {
+      expect(await renderSwitch('group.windows', { entity_id: ['binary_sensor.a', 'binary_sensor.b'] })).toBeNull();
+      expect(await renderSwitch('group.lamps', { entity_id: ['binary_sensor.a', 'light.b'] })).toBeTruthy();
+    });
+
+    it('should move the switch back when the service call fails', async () => {
+      (hass.callService as Mock).mockRejectedValue(new Error('not supported'));
+      const toggle = (await renderSwitch('climate.test'))!;
+      toggle.checked = true;
+      toggle.dispatchEvent(new Event('change', { bubbles: true }));
+      await vi.waitFor(() => expect(toggle.checked).toBe(false));
     });
 
     // Material's switch redispatches an activation click, so one tap reached a click
@@ -2080,6 +2220,57 @@ describe('BackgroundGraphEntities', () => {
 
       const icon = element.shadowRoot?.querySelector('ha-state-icon');
       expect(icon?.getAttribute('style')).toBe('color: rgb(255, 0, 0)');
+    });
+  });
+
+  describe('Colour precedence', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const global = [
+      { value: 0, color: '#0000ff' },
+      { value: 100, color: '#ff0000' },
+    ];
+    const own = [
+      { value: 0, color: '#ffffff' },
+      { value: 100, color: '#000000' },
+    ];
+
+    // The line, the icon and the edit-mode dots of one row have to agree.
+    it.each<[string, Partial<EntityConfig>, string[] | string, string]>([
+      ['global thresholds when the row only sets a bound', { graph_min: 0 }, ['#0000ff', '#ff0000'], 'rgb(255, 0, 0)'],
+      ["the row's line color", { line_color: '#00ff00' }, '#00ff00', '#00ff00'],
+      [
+        "the row's thresholds",
+        { color_thresholds: own, line_color: '#00ff00' },
+        ['#ffffff', '#000000'],
+        'rgb(0, 0, 0)',
+      ],
+      ['the global line color for an empty list', { color_thresholds: [] }, '#123456', '#123456'],
+    ])('uses %s', async (_name, row, line, point) => {
+      hass.states['sensor.test'].state = '100';
+      (hass.callWS as Mock).mockResolvedValue({ 'sensor.test': [{ lu: Date.now() / 1000 - 90_000, s: '100' }] });
+      element.hass = hass;
+      element.editMode = true;
+      element.setConfig({
+        ...config,
+        color_thresholds: global,
+        line_color: '#123456',
+        entities: [{ entity: 'sensor.test', auto_icon_color: true, overwrite_graph_appearance: true, ...row }],
+      });
+      await flushFrames();
+
+      const root = element.shadowRoot!;
+      const stops = [...root.querySelectorAll('linearGradient > *')].map((stop) => stop.getAttribute('stop-color'));
+      const stroke = root.querySelector('path.graph-path')?.getAttribute('stroke');
+      expect(stops.length ? stops : stroke).toEqual(line);
+      expect(root.querySelector('ha-state-icon')?.getAttribute('style')).toBe(`color: ${point}`);
+      expect(root.querySelector('.graph-dot')?.getAttribute('fill')).toBe(point);
     });
   });
 

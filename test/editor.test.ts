@@ -300,6 +300,32 @@ describe('BackgroundGraphEntitiesEditor', () => {
 
       expect(lastConfig()).not.toHaveProperty('color_thresholds');
     });
+
+    it('shows one colour picker at a time and closes it on an outside click', async () => {
+      editor.setConfig({
+        type: 'custom:background-graph-entities',
+        entities: ['sensor.test'],
+        color_thresholds: [
+          { value: 0, color: '#000000' },
+          { value: 1, color: '#ffffff' },
+        ],
+      });
+      document.body.appendChild(editor);
+      await editor.updateComplete;
+      const press = async (target: EventTarget): Promise<string[]> => {
+        target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, composed: true }));
+        await editor.updateComplete;
+        return [...editor.shadowRoot!.querySelectorAll<HTMLElement>('.color-picker-popup')].map((p) => p.style.display);
+      };
+      const wrappers = editor.shadowRoot!.querySelectorAll('.color-input-wrapper');
+
+      expect(await press(wrappers[0])).toEqual(['block', '']);
+      expect(await press(wrappers[1])).toEqual(['', 'block']);
+      expect(await press(wrappers[1])).toEqual(['', '']);
+      await press(wrappers[0]);
+      expect(await press(document.body)).toEqual(['', '']);
+      editor.remove();
+    });
   });
 
   describe('Sorting', () => {

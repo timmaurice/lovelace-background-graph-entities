@@ -39,6 +39,8 @@ const DEFAULT_POINTS_PER_HOUR = 1;
 // Matches the default the README documents. Without it the card fetched history
 // exactly once and then never again, so an unconfigured card froze forever.
 const DEFAULT_UPDATE_INTERVAL = 600;
+// Seconds to wait after a failed history request.
+const RETRY_INTERVAL = 30;
 const DEFAULT_CURVE = 'spline';
 
 // D3/Rendering constants
@@ -58,20 +60,32 @@ const MAX_FRACTION_DIGITS = 20;
 // Home Assistant's entity-id pattern (`VALID_ENTITY_ID` in homeassistant/core.py).
 const VALID_ENTITY_ID = /^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$/;
 
-// Only `not_configured` reaches this map today. `not_found` is listed but never
-// read - _renderProblemRow branches to Home Assistant's own "Unavailable"
-// wording for it, which is what the card has always shown - and `wrong_domain`
-// and `not_numeric` cannot be produced at all, because the render path calls
-// resolveEntity() without the options that raise them. The entries stay because
-// the Record type demands one per reason; they become live the moment a caller
-// passes `domains` or `numeric`.
-const PROBLEM_MESSAGE_KEYS: Record<EntityProblem, string> = {
-  not_configured: 'no_entity',
-  not_found: 'not_found',
-  wrong_domain: 'wrong_domain',
-  unavailable: 'no_entity',
-  not_numeric: 'not_numeric',
-};
+// Domains that can be `on`/`off` and that `homeassistant.toggle` handles. An
+// allow-list, because Home Assistant ignores the call for any other domain
+// (`schedule`, `calendar`, `water_heater`, ...) and the switch would do nothing.
+const TOGGLEABLE_DOMAINS = new Set([
+  'alert',
+  'automation',
+  'climate',
+  'fan',
+  'group',
+  'humidifier',
+  'input_boolean',
+  'light',
+  'media_player',
+  'remote',
+  'script',
+  'siren',
+  'switch',
+]);
+
+/** A group is toggled through its members, so at least one has to support it. */
+function canToggle(entityId: string, stateObj: HassEntity): boolean {
+  const ids = entityId.startsWith('group.')
+    ? ((stateObj.attributes.entity_id as string[] | undefined) ?? [])
+    : [entityId];
+  return ids.some((id) => TOGGLEABLE_DOMAINS.has(id.split('.')[0]));
+}
 
 // Quantities that change slowly enough to draw a smooth background line. Power,
 // current, battery and the like are left out: the card fits any numeric sensor,
@@ -146,6 +160,8 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   // Sequence number of the latest history request; older responses are dropped.
   private _historyRequestSeq = 0;
   private _historyFetched = false;
+  private _lastFetchAt = 0;
+  private _lastFetchFailed = false;
   // The history-relevant slice of the config, so an unrelated edit does not
   // throw away data that is still correct.
   private _historySignature?: string;
@@ -160,10 +176,13 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   private _renderRetryMap = new Map<HTMLElement, number>();
   private _resizeObserver?: ResizeObserver;
   private _resizeFrame?: number;
+  private _sortedEntities: EntityConfig[] = [];
   private _lastSortedEntityIds: string[] = [];
 
   public setConfig(config: BackgroundGraphEntitiesConfig): void {
-    if (!config || !config.entities || !Array.isArray(config.entities) || config.entities.length === 0) {
+    // An empty list item (a stray `-` in YAML) arrives as null.
+    const entities = Array.isArray(config?.entities) ? config.entities.filter(Boolean) : [];
+    if (entities.length === 0) {
       // setConfig can run before `hass` is set, and `localize` needs it.
       throw new Error(
         this.hass
@@ -173,7 +192,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     }
 
     this._config = config;
-    this._entities = config.entities.map((entityConf) =>
+    this._entities = entities.map((entityConf) =>
       typeof entityConf === 'string' ? { entity: entityConf } : entityConf,
     );
 
@@ -192,21 +211,18 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
       this._historyFetched = false;
       this._history = new Map();
     }
-    this._setupUpdateInterval();
+    this._scheduleFetch();
   }
 
   connectedCallback(): void {
     super.connectedCallback();
-    this._setupUpdateInterval();
+    this._scheduleFetch();
     this._observeResize();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    if (this._timerId) {
-      clearInterval(this._timerId);
-      this._timerId = undefined;
-    }
+    clearTimeout(this._timerId);
     this._resizeObserver?.disconnect();
     this._resizeObserver = undefined;
     if (this._resizeFrame !== undefined) {
@@ -232,15 +248,21 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     this._resizeObserver.observe(this);
   }
 
-  private _setupUpdateInterval(): void {
-    if (this._timerId) clearInterval(this._timerId);
-    if (!this._config) return;
+  // Home Assistant keeps the element when the user switches views, so the wait
+  // counts from the last request, not from the moment the card is shown again.
+  private _scheduleFetch(): void {
+    clearTimeout(this._timerId);
+    // The first request for a config is made by updated().
+    if (!this._historyFetched || !this.isConnected) return;
     // An explicit 0 is the documented way to switch refreshing off; anything
     // negative is not a shorter interval but a typo, so it falls back instead.
     // A quoted YAML `"0"` means the same as a bare `0`, so coerce before both.
     const configured = coerceNumber(this._config.update_interval);
     const interval = configured === 0 ? 0 : positiveOr(configured, DEFAULT_UPDATE_INTERVAL);
-    if (interval > 0) this._timerId = window.setInterval(() => this._fetchAndStoreAllHistory(), interval * MS_IN_S);
+    const wait = this._lastFetchFailed ? RETRY_INTERVAL : interval;
+    if (wait === 0) return;
+    const due = this._lastFetchAt + wait * MS_IN_S - Date.now();
+    this._timerId = window.setTimeout(() => this._fetchAndStoreAllHistory(), Math.max(0, due));
   }
 
   public static async getConfigElement(): Promise<LovelaceCardEditor> {
@@ -319,14 +341,32 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     return { columns: 'full', min_columns: 6, rows: 'auto', min_rows: 1 };
   }
 
+  // `hass` is a new object on every state change in the house. Only the parts a
+  // row reads are worth a render.
+  protected shouldUpdate(changedProperties: Map<string | number | symbol, unknown>): boolean {
+    if (!changedProperties.has('hass') || changedProperties.size > 1) return true;
+    const oldHass = changedProperties.get('hass') as HomeAssistant | undefined;
+    const hass = this.hass;
+    if (!oldHass || !hass) return true;
+    return (
+      (['locale', 'language', 'localize', 'themes', 'formatEntityName'] as const).some(
+        (key) => oldHass[key] !== hass[key],
+      ) ||
+      this._entities.some((conf) =>
+        [conf.entity, conf.graph_entity, conf.extra_value_entity].some(
+          (id) => id && (oldHass.states[id] !== hass.states[id] || oldHass.entities?.[id] !== hass.entities?.[id]),
+        ),
+      )
+    );
+  }
+
   protected updated(changedProperties: Map<string | number | symbol, unknown>): void {
     if (this._config && this.hass && !this._historyFetched) {
       this._historyFetched = true; // Prevent re-fetching on every subsequent update
       this._fetchAndStoreAllHistory();
     }
 
-    const sortedEntities = this._getSortedEntities();
-    const sortedIds = sortedEntities.map((e) => e.entity);
+    const sortedIds = this._sortedEntities.map((e) => e.entity);
     const orderChanged =
       sortedIds.length !== this._lastSortedEntityIds.length ||
       sortedIds.some((id, idx) => id !== this._lastSortedEntityIds[idx]);
@@ -416,69 +456,36 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     return `url(#${gradientId})`;
   }
 
+  // One order of precedence for line, dots and icon: the row's thresholds, the
+  // row's line color, the global thresholds, the global line color, the theme.
+  private _getGraphColors(entityConfig?: EntityConfig): { thresholds: ColorThreshold[]; lineColor: string } {
+    const row = entityConfig?.overwrite_graph_appearance ? entityConfig : undefined;
+    return {
+      thresholds: row?.color_thresholds ?? (row?.line_color ? undefined : this._config.color_thresholds) ?? [],
+      lineColor: row?.line_color ?? this._config.line_color ?? (this.hass.themes?.darkMode ? 'white' : 'black'),
+    };
+  }
+
   private _setupGradient(
     svg: Selection<SVGSVGElement, unknown, null, undefined>,
     yScale: ScaleLinear<number, number>,
     gradientId: string,
     entityConfig?: EntityConfig,
   ): string {
-    const isDarkMode = this.hass.themes?.darkMode ?? false;
-    const defaultColor = isDarkMode ? 'white' : 'black';
-
-    // Check for entity-specific appearance override first
-    if (entityConfig?.overwrite_graph_appearance) {
-      const entityThresholds = entityConfig.color_thresholds;
-      if (entityThresholds && entityThresholds.length > 0) {
-        return this._createGradient(svg, yScale, gradientId, entityThresholds);
-      }
-      // If no entity thresholds, use entity line color, or fall back to global, then default.
-      return entityConfig.line_color ?? this._config.line_color ?? defaultColor;
-    }
-
-    // If no entity override, use global settings
-    const globalThresholds = this._config.color_thresholds;
-    if (globalThresholds && globalThresholds.length > 0) {
-      return this._createGradient(svg, yScale, gradientId, globalThresholds);
-    }
-
-    // Fallback to global line color, then default.
-    return this._config.line_color ?? defaultColor;
+    const { thresholds, lineColor } = this._getGraphColors(entityConfig);
+    return thresholds.length > 0 ? this._createGradient(svg, yScale, gradientId, thresholds) : lineColor;
   }
 
   private _getDotColor(value: number, entityConfig?: EntityConfig): string {
-    const isDarkMode = this.hass.themes?.darkMode ?? false;
-    const defaultColor = isDarkMode ? 'white' : 'black';
+    const { thresholds, lineColor } = this._getGraphColors(entityConfig);
+    if (thresholds.length === 0) return lineColor;
 
-    let thresholds: ColorThreshold[] | undefined;
-    let lineColor: string | undefined;
-
-    if (entityConfig?.overwrite_graph_appearance) {
-      thresholds = entityConfig.color_thresholds;
-      lineColor = entityConfig.line_color;
-    }
-
-    // If no entity-specific override, use global settings
-    if (thresholds === undefined) {
-      thresholds = this._config.color_thresholds;
-    }
-    if (lineColor === undefined) {
-      lineColor = this._config.line_color;
-    }
-
-    // Use thresholds if available
-    if (thresholds && thresholds.length > 0) {
-      const sortedThresholds = [...thresholds].sort((a, b) => a.value - b.value);
-
-      const colorScale = scaleLinear<string>()
-        .domain(sortedThresholds.map((t) => t.value))
-        .range(sortedThresholds.map((t) => t.color))
-        .clamp(true);
-
-      return colorScale(value);
-    }
-
-    // Fallback to line color, then default.
-    return lineColor ?? defaultColor;
+    const sortedThresholds = [...thresholds].sort((a, b) => a.value - b.value);
+    const colorScale = scaleLinear<string>()
+      .domain(sortedThresholds.map((t) => t.value))
+      .range(sortedThresholds.map((t) => t.color))
+      .clamp(true);
+    return colorScale(value);
   }
 
   private _pickHistoryValue(
@@ -607,6 +614,13 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     return Math.min(Math.ceil(-Math.log10(abs)) + 1, MAX_FRACTION_DIGITS);
   }
 
+  // The decimals of the raw state, or undefined when the state is not a number.
+  private _inferPrecision(state: string, value: number, transformed: boolean): number | undefined {
+    if (coerceNumber(state) === undefined) return undefined;
+    const decimals = state.includes('.') ? state.length - state.indexOf('.') - 1 : 0;
+    return transformed ? Math.max(decimals, this._transformPrecisionFloor(value)) : decimals;
+  }
+
   private _getAutoIconColor(entityConfig: EntityConfig): string | undefined {
     if (!entityConfig.auto_icon_color) return undefined;
     const graphEntityId = entityConfig.graph_entity || entityConfig.entity;
@@ -720,7 +734,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   }
 
   public getCardSize(): number {
-    return this._config?.entities.length ? this._config.entities.length + 1 : 1;
+    return this._entities.length + 1;
   }
 
   private _openEntityPopup(entityId: string): void {
@@ -733,9 +747,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     this.dispatchEvent(event);
   }
 
-  private _toggleEntity(entityId: string): void {
-    this.hass.callService('homeassistant', 'toggle', {
-      entity_id: entityId,
+  private _toggleEntity(entityId: string, toggle?: HTMLElement & { checked?: boolean }): void {
+    this.hass.callService('homeassistant', 'toggle', { entity_id: entityId }).catch(() => {
+      // Home Assistant has already shown the error. The state did not change, so
+      // no render moves the switch back.
+      if (toggle) toggle.checked = this.hass.states[entityId]?.state === 'on';
     });
   }
 
@@ -786,14 +802,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
         const unitOverride = unitConfig === false ? '' : unitConfig;
         const unit = (broken ? undefined : unitOverride) ?? stateObj.attributes.unit_of_measurement ?? '';
         let precision = this.hass.entities[entityId]?.display_precision;
-        if (!broken && transform && precision === undefined && !isNaN(stateNum)) {
+        if (!broken && transform && precision === undefined) {
           // Companions normally format only with an explicit registry precision,
           // but a transformed number must be formatted (String(num) can carry
           // float artifacts) — infer from the raw state like the main value.
-          const rawDecimals = stateObj.state.includes('.')
-            ? stateObj.state.length - stateObj.state.indexOf('.') - 1
-            : 0;
-          precision = Math.max(rawDecimals, this._transformPrecisionFloor(num));
+          precision = this._inferPrecision(stateObj.state, num, true);
         }
         if (!Number.isFinite(num)) {
           // Same rule as the main value: a text state gets no unit.
@@ -822,11 +835,9 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     // Lets _renderAllGraphs resolve THIS row's config even when the same entity
     // appears in several rows (reference identity, so duplicates resolve too).
     const entityIndex = this._entities.indexOf(entityConfig);
-    const stateNum = coerceNumber(stateObj.state) ?? NaN;
     let displayValue: string;
     const isBooleanState = stateObj.state === 'on' || stateObj.state === 'off';
-    const domain = entityConfig.entity.split('.')[0];
-    const isToggleable = isBooleanState && !['binary_sensor', 'sensor', 'update'].includes(domain);
+    const isToggleable = isBooleanState && canToggle(entityConfig.entity, stateObj);
     const isTileStyle = this._config.tile_style === true;
     const isActive = isBooleanState && stateObj.state === 'on';
     const autoIconColor = this._getAutoIconColor(entityConfig);
@@ -913,24 +924,27 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
       // Prefer the entity registry's display_precision. When that isn't set,
       // infer the precision from the current state string so that max/min
       // values match the formatting users already see for `latest`.
-      let inferredPrecision =
-        !isNaN(stateNum) && stateObj.state.includes('.')
-          ? stateObj.state.length - stateObj.state.indexOf('.') - 1
-          : !isNaN(stateNum)
-            ? 0
-            : undefined;
-      if (!broken && entityConfig.value_transform && inferredPrecision !== undefined) {
-        inferredPrecision = Math.max(inferredPrecision, this._transformPrecisionFloor(effectiveNum));
-      }
-      const displayPrecision = entityDisplay?.display_precision ?? inferredPrecision;
+      const displayPrecision =
+        entityDisplay?.display_precision ??
+        this._inferPrecision(stateObj.state, effectiveNum, !broken && !!entityConfig.value_transform);
       let valueToDisplay = effectiveStateString;
-      if (!isNaN(effectiveNum) && typeof displayPrecision === 'number') {
+      if (typeof displayPrecision === 'number') {
         // Use the user's HA locale so thousands separators / decimal mark match
         // the rest of the UI, while still honoring display_precision.
         valueToDisplay = formatNumber(effectiveNum, this.hass.locale, displayPrecision);
       }
       displayValue = [valueToDisplay, unit].filter(Boolean).join(' ');
     }
+
+    const icon = entityConfig.icon
+      ? html`<ha-icon class="entity-icon" .icon=${entityConfig.icon} style=${iconStyle}></ha-icon>`
+      : html`<ha-state-icon
+          class="entity-icon"
+          .hass=${this.hass}
+          .stateObj=${stateObj}
+          .stateColor=${isTileStyle && !autoIconColor}
+          style=${iconStyle}
+        ></ha-state-icon>`;
 
     if (isTileStyle) {
       return html`
@@ -964,17 +978,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
                     }}
                     @keydown=${isToggleable ? handleKeyboardToggle : null}
                   >
-                    ${
-                      entityConfig.icon
-                        ? html`<ha-icon class="entity-icon" .icon=${entityConfig.icon} style=${iconStyle}></ha-icon>`
-                        : html`<ha-state-icon
-                            class="entity-icon"
-                            .hass=${this.hass}
-                            .stateObj=${stateObj}
-                            .stateColor=${isTileStyle && !autoIconColor}
-                            style=${iconStyle}
-                          ></ha-state-icon>`
-                    }
+                    ${icon}
                   </div>
                 `
               : ''
@@ -1004,35 +1008,19 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
         @click=${() => this._openEntityPopup(entityConfig.entity)}
         @keydown=${handleRowKeydown}
       >
-        ${
-          showIcon
-            ? entityConfig.icon
-              ? html`<ha-icon class="entity-icon" .icon=${entityConfig.icon} style=${iconStyle}></ha-icon>`
-              : html`<ha-state-icon
-                  class="entity-icon"
-                  .hass=${this.hass}
-                  .stateObj=${stateObj}
-                  .stateColor=${isTileStyle && !autoIconColor}
-                  style=${iconStyle}
-                ></ha-state-icon>`
-            : ''
-        }
+        ${showIcon ? icon : ''}
         <div class="entity-name">
           <span class="name-text" title=${rowLabel}>${rowLabel}</span>
           ${
-            isToggleable && !isTileStyle && secondaryDisplayValue
+            isToggleable && secondaryDisplayValue
               ? html`<span class="secondary-value-inline">${secondaryDisplayValue}</span>`
               : ''
           }
-          ${
-            isToggleable && !isTileStyle && extraDisplayValue
-              ? html`<span class="extra-value-inline">${extraDisplayValue}</span>`
-              : ''
-          }
+          ${isToggleable && extraDisplayValue ? html`<span class="extra-value-inline">${extraDisplayValue}</span>` : ''}
         </div>
         <div class="graph-container" data-entity-id=${entityConfig.entity} data-entity-index=${entityIndex}></div>
         ${
-          isToggleable && !isTileStyle
+          isToggleable
             ? html`
                 <div class="entity-value entity-with-toggle">
                   <!-- Toggles on change, not click: Material's switch redispatches an activation
@@ -1044,7 +1032,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
                     @click=${(e: Event) => e.stopPropagation()}
                     @change=${(e: Event) => {
                       e.stopPropagation();
-                      this._toggleEntity(entityConfig.entity);
+                      this._toggleEntity(entityConfig.entity, e.currentTarget as HTMLElement);
                     }}
                   ></ha-switch>
                 </div>
@@ -1058,7 +1046,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
                   // Companion values sit on their own line under the main value so long
                   // labels don't stretch across the graph. A separator is only drawn
                   // between them, by CSS, when both are present.
-                  !isToggleable && (secondaryDisplayValue || extraDisplayValue)
+                  secondaryDisplayValue || extraDisplayValue
                     ? html`<span class="companion-line">
                         ${secondaryDisplayValue ? html`<span class="secondary-value">${secondaryDisplayValue}</span>` : ''}
                         ${extraDisplayValue ? html`<span class="extra-value">${extraDisplayValue}</span>` : ''}
@@ -1079,7 +1067,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     const message =
       reason === 'not_found'
         ? this.hass.localize('state.default.unavailable') || localize(this.hass, UNAVAILABLE_KEY)
-        : localize(this.hass, `component.bge.card.${PROBLEM_MESSAGE_KEYS[reason]}`);
+        : localize(this.hass, 'component.bge.card.no_entity');
 
     return html`
       <div
@@ -1290,20 +1278,21 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     // de-duplicated first: a 60-row card used to issue 60 websocket calls for
     // what the recorder answers in one.
     // HA rejects the whole request if one id is neither a known entity nor a valid entity id,
-    // so a typo would blank every graph and, as a failed fetch, retry on every hass update.
+    // so a typo would blank every graph.
     const entityIds = [
       ...new Set(this._entities.map((conf) => conf.graph_entity || conf.entity).filter(Boolean)),
     ].filter((id) => this.hass?.states?.[id] || VALID_ENTITY_ID.test(id));
     const seq = ++this._historyRequestSeq;
+    this._lastFetchAt = Date.now();
     const history = await this._fetchHistory(entityIds);
     // A response that arrives after a newer request was started belongs to an
     // outdated window/config and must not overwrite the newer data.
     if (seq !== this._historyRequestSeq) return;
-    // A failed fetch keeps the last good data instead of blanking every graph
-    // until the next interval. It also lets the next hass update retry, so a failed first
-    // fetch does not leave the graphs blank; hass updates pace the retries.
+    // A failed fetch keeps the last good data instead of blanking every graph,
+    // and is tried again after RETRY_INTERVAL.
     if (history) this._history = history;
-    else this._historyFetched = false;
+    this._lastFetchFailed = !history;
+    this._scheduleFetch();
   }
 
   private async _fetchHistory(entityIds: string[]): Promise<HistoryMap | null> {
@@ -1394,16 +1383,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
 
       // Precision
       const entityDisplay = this.hass.entities[entityConfig.entity];
-      let inferredPrecision = stateObj.state.includes('.')
-        ? stateObj.state.length - stateObj.state.indexOf('.') - 1
-        : 0;
-      if (entityConfig.value_transform) {
-        inferredPrecision = Math.max(inferredPrecision, this._transformPrecisionFloor(effectiveNum));
-      }
-      const displayPrecision = entityDisplay?.display_precision ?? inferredPrecision;
-      if (displayPrecision !== undefined && displayPrecision > maxPrecision) {
-        maxPrecision = displayPrecision;
-      }
+      const displayPrecision =
+        entityDisplay?.display_precision ??
+        this._inferPrecision(stateObj.state, effectiveNum, !!entityConfig.value_transform) ??
+        this._transformPrecisionFloor(effectiveNum);
+      maxPrecision = Math.max(maxPrecision, displayPrecision);
     }
 
     if (count === 0) return '';
@@ -1420,7 +1404,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
       return html``;
     }
 
-    const sortedEntities = this._getSortedEntities();
+    this._sortedEntities = this._getSortedEntities();
     const title = this._config.title;
     const averageSuffix = this._getAverageTitleSuffix();
 
@@ -1441,7 +1425,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
             this._config.line_length === 'short' ? 'short' : ''
           }"
         >
-          ${sortedEntities.map((entity) => this._renderEntityRow(entity))}
+          ${this._sortedEntities.map((entity) => this._renderEntityRow(entity))}
         </div>
       </ha-card>
     `;
