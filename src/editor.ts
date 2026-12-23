@@ -88,15 +88,8 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
     }
 
     // Otherwise, the click was outside, so close the picker.
-    this._closeActiveColorPicker();
-  };
-
-  private _closeActiveColorPicker(): void {
-    if (!this._activeColorPicker) return;
-    const popups = this.renderRoot.querySelectorAll<HTMLElement>('.color-picker-popup');
-    popups.forEach((p) => (p.style.display = 'none'));
     this._activeColorPicker = null;
-  }
+  };
 
   private _updateEntityOrGlobalConfig(
     entityIndex: number | null,
@@ -124,19 +117,11 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
 
   private _toggleColorPicker(ev: MouseEvent, pickerId: string): void {
     ev.stopPropagation();
-    const targetPopup = this.renderRoot.querySelector<HTMLElement>(`.color-picker-popup[data-picker-id="${pickerId}"]`);
-    if (!targetPopup) return;
+    this._activeColorPicker = this._activeColorPicker === pickerId ? null : pickerId;
+  }
 
-    const isVisible = this._activeColorPicker === pickerId;
-
-    // Hide all popups first
-    this._closeActiveColorPicker();
-
-    // If the target was not visible, show it.
-    if (!isVisible) {
-      targetPopup.style.display = 'block';
-      this._activeColorPicker = pickerId;
-    }
+  private _popupStyle(pickerId: string): string {
+    return this._activeColorPicker === pickerId ? 'display: block' : '';
   }
 
   private _handleColorModeChange(ev: Event, entityIndex: number | null = null): void {
@@ -933,7 +918,6 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
             ? html`
                 <div
                   class="color-input-wrapper"
-                  data-picker-id="entity_line_color_${index}"
                   @mousedown=${(e: MouseEvent) => this._toggleColorPicker(e, `entity_line_color_${index}`)}
                 >
                   <ha-input
@@ -947,7 +931,7 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
                   <div class="color-preview" style="background-color: ${finalLineColor}"></div>
                   <div
                     class="color-picker-popup"
-                    data-picker-id="entity_line_color_${index}"
+                    style=${this._popupStyle(`entity_line_color_${index}`)}
                     @mousedown=${(e: MouseEvent) => e.stopPropagation()}
                   >
                     <hex-color-picker
@@ -959,21 +943,22 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
                   </div>
                 </div>
               `
-            : this._renderEntityThresholdsEditor(index)
+            : this._renderThresholdsEditor(entityConf.color_thresholds, index)
         }
       </div>
     `;
   }
 
-  private _renderEntityThresholdsEditor(entityIndex: number): TemplateResult {
-    const entityConf = this._config.entities[entityIndex];
-    if (!entityConf) return html``;
+  /** `entityIndex` is null for the global list. */
+  private _renderThresholdsEditor(thresholds: ColorThreshold[] = [], entityIndex: number | null): TemplateResult {
+    const heading = localize(this.hass, 'component.bge.editor.color_thresholds');
+    const pickerId = (index: number) => `threshold_${entityIndex}_${index}`;
 
     return html`
       <div>
-        <h4>${localize(this.hass, 'component.bge.editor.color_thresholds')}</h4>
+        ${entityIndex === null ? html`<h3>${heading}</h3>` : html`<h4>${heading}</h4>`}
         <div class="entities-container">
-          ${(entityConf.color_thresholds || []).map(
+          ${thresholds.map(
             (threshold, index) => html`
               <div
                 class="entity-container threshold-container ${
@@ -1002,9 +987,7 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
                   ></ha-input>
                   <div
                     class="color-input-wrapper"
-                    data-picker-id=${`entity_${entityIndex}_threshold_${index}`}
-                    @mousedown=${(e: MouseEvent) =>
-                      this._toggleColorPicker(e, `entity_${entityIndex}_threshold_${index}`)}
+                    @mousedown=${(e: MouseEvent) => this._toggleColorPicker(e, pickerId(index))}
                   >
                     <ha-input
                       .label=${localize(this.hass, 'component.bge.editor.color')}
@@ -1015,7 +998,7 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
                     <div class="color-preview" style="background-color: ${threshold.color}"></div>
                     <div
                       class="color-picker-popup"
-                      data-picker-id=${`entity_${entityIndex}_threshold_${index}`}
+                      style=${this._popupStyle(pickerId(index))}
                       @mousedown=${(e: MouseEvent) => e.stopPropagation()}
                     >
                       <hex-color-picker
@@ -1199,7 +1182,6 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
             ? html`
                 <div
                   class="color-input-wrapper"
-                  data-picker-id="line_color"
                   @mousedown=${(e: MouseEvent) => this._toggleColorPicker(e, 'line_color')}
                 >
                   <ha-input
@@ -1215,7 +1197,7 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
                   ></div>
                   <div
                     class="color-picker-popup"
-                    data-picker-id="line_color"
+                    style=${this._popupStyle('line_color')}
                     @mousedown=${(e: MouseEvent) => e.stopPropagation()}
                   >
                     <hex-color-picker
@@ -1226,75 +1208,7 @@ export class BackgroundGraphEntitiesEditor extends LitElement implements Lovelac
                   </div>
                 </div>
               `
-            : html`
-                <div>
-                  <h3>${localize(this.hass, 'component.bge.editor.color_thresholds')}</h3>
-                  <div class="entities-container">
-                    ${(this._config.color_thresholds || []).map(
-                      (threshold, index) => html`
-                        <div
-                          class="entity-container threshold-container ${
-                            this._dropThresholdIndex === index ? 'drag-over' : ''
-                          } ${this._draggedThresholdIndex === index ? 'dragging' : ''}"
-                          draggable="true"
-                          @dragstart=${(e: DragEvent) => this._handleThresholdDragStart(e, index)}
-                          @dragover=${(e: DragEvent) => this._handleThresholdDragOver(e, index)}
-                          @dragleave=${() => (this._dropThresholdIndex = null)}
-                          @drop=${(e: DragEvent) => this._handleThresholdDrop(e, null)}
-                          @dragend=${() => {
-                            this._draggedThresholdIndex = null;
-                            this._dropThresholdIndex = null;
-                          }}
-                        >
-                          <div class="drag-handle">
-                            <ha-icon icon="mdi:drag-vertical"></ha-icon>
-                          </div>
-                          <div class="threshold-inputs">
-                            <ha-input
-                              .label=${localize(this.hass, 'component.bge.editor.value')}
-                              type="number"
-                              .value=${String(threshold.value)}
-                              data-field="value"
-                              @change=${(e: Event) => this._thresholdChanged(e, index, null)}
-                            ></ha-input>
-                            <div
-                              class="color-input-wrapper"
-                              data-picker-id=${`threshold_${index}`}
-                              @mousedown=${(e: MouseEvent) => this._toggleColorPicker(e, `threshold_${index}`)}
-                            >
-                              <ha-input
-                                .label=${localize(this.hass, 'component.bge.editor.color')}
-                                .value=${threshold.color}
-                                data-field="color"
-                                data-index=${String(index)}
-                                @change=${(e: Event) => this._thresholdChanged(e, index, null)}
-                              ></ha-input>
-                              <div class="color-preview" style="background-color: ${threshold.color}"></div>
-                              <div
-                                class="color-picker-popup"
-                                data-picker-id=${`threshold_${index}`}
-                                @mousedown=${(e: MouseEvent) => e.stopPropagation()}
-                              >
-                                <hex-color-picker
-                                  .color=${threshold.color}
-                                  data-field="color"
-                                  @color-changed=${(e: CustomEvent) => this._thresholdChanged(e, index, null)}
-                                ></hex-color-picker>
-                              </div>
-                            </div>
-                          </div>
-                          <ha-icon-button class="remove-icon" @click=${() => this._removeThreshold(index, null)}
-                            ><ha-icon icon="mdi:close"></ha-icon
-                          ></ha-icon-button>
-                        </div>
-                      `,
-                    )}
-                  </div>
-                  <ha-button size="s" class="add-threshold-button" @click=${() => this._addThreshold(null)}>
-                    ${localize(this.hass, 'component.bge.editor.add_threshold')}
-                  </ha-button>
-                </div>
-              `
+            : this._renderThresholdsEditor(this._config.color_thresholds, null)
         }
 
         <h3>${localize(this.hass, 'component.bge.editor.sorting')}</h3>
