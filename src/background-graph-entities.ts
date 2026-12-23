@@ -425,69 +425,36 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     return `url(#${gradientId})`;
   }
 
+  // One order of precedence for line, dots and icon: the row's thresholds, the
+  // row's line color, the global thresholds, the global line color, the theme.
+  private _getGraphColors(entityConfig?: EntityConfig): { thresholds: ColorThreshold[]; lineColor: string } {
+    const row = entityConfig?.overwrite_graph_appearance ? entityConfig : undefined;
+    return {
+      thresholds: row?.color_thresholds ?? (row?.line_color ? undefined : this._config.color_thresholds) ?? [],
+      lineColor: row?.line_color ?? this._config.line_color ?? (this.hass.themes?.darkMode ? 'white' : 'black'),
+    };
+  }
+
   private _setupGradient(
     svg: Selection<SVGSVGElement, unknown, null, undefined>,
     yScale: ScaleLinear<number, number>,
     gradientId: string,
     entityConfig?: EntityConfig,
   ): string {
-    const isDarkMode = this.hass.themes?.darkMode ?? false;
-    const defaultColor = isDarkMode ? 'white' : 'black';
-
-    // Check for entity-specific appearance override first
-    if (entityConfig?.overwrite_graph_appearance) {
-      const entityThresholds = entityConfig.color_thresholds;
-      if (entityThresholds && entityThresholds.length > 0) {
-        return this._createGradient(svg, yScale, gradientId, entityThresholds);
-      }
-      // If no entity thresholds, use entity line color, or fall back to global, then default.
-      return entityConfig.line_color ?? this._config.line_color ?? defaultColor;
-    }
-
-    // If no entity override, use global settings
-    const globalThresholds = this._config.color_thresholds;
-    if (globalThresholds && globalThresholds.length > 0) {
-      return this._createGradient(svg, yScale, gradientId, globalThresholds);
-    }
-
-    // Fallback to global line color, then default.
-    return this._config.line_color ?? defaultColor;
+    const { thresholds, lineColor } = this._getGraphColors(entityConfig);
+    return thresholds.length > 0 ? this._createGradient(svg, yScale, gradientId, thresholds) : lineColor;
   }
 
   private _getDotColor(value: number, entityConfig?: EntityConfig): string {
-    const isDarkMode = this.hass.themes?.darkMode ?? false;
-    const defaultColor = isDarkMode ? 'white' : 'black';
+    const { thresholds, lineColor } = this._getGraphColors(entityConfig);
+    if (thresholds.length === 0) return lineColor;
 
-    let thresholds: ColorThreshold[] | undefined;
-    let lineColor: string | undefined;
-
-    if (entityConfig?.overwrite_graph_appearance) {
-      thresholds = entityConfig.color_thresholds;
-      lineColor = entityConfig.line_color;
-    }
-
-    // If no entity-specific override, use global settings
-    if (thresholds === undefined) {
-      thresholds = this._config.color_thresholds;
-    }
-    if (lineColor === undefined) {
-      lineColor = this._config.line_color;
-    }
-
-    // Use thresholds if available
-    if (thresholds && thresholds.length > 0) {
-      const sortedThresholds = [...thresholds].sort((a, b) => a.value - b.value);
-
-      const colorScale = scaleLinear<string>()
-        .domain(sortedThresholds.map((t) => t.value))
-        .range(sortedThresholds.map((t) => t.color))
-        .clamp(true);
-
-      return colorScale(value);
-    }
-
-    // Fallback to line color, then default.
-    return lineColor ?? defaultColor;
+    const sortedThresholds = [...thresholds].sort((a, b) => a.value - b.value);
+    const colorScale = scaleLinear<string>()
+      .domain(sortedThresholds.map((t) => t.value))
+      .range(sortedThresholds.map((t) => t.color))
+      .clamp(true);
+    return colorScale(value);
   }
 
   private _pickHistoryValue(

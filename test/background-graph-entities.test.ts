@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi, Mock, beforeAll } from 'vitest';
-import { HomeAssistant, BackgroundGraphEntitiesConfig } from '../src/types';
+import { HomeAssistant, BackgroundGraphEntitiesConfig, EntityConfig } from '../src/types';
 import type { BackgroundGraphEntities as BackgroundGraphEntitiesType } from '../src/background-graph-entities';
 import {
   MAX_DOWNSAMPLE_BUCKETS,
@@ -2128,6 +2128,57 @@ describe('BackgroundGraphEntities', () => {
 
       const icon = element.shadowRoot?.querySelector('ha-state-icon');
       expect(icon?.getAttribute('style')).toBe('color: rgb(255, 0, 0)');
+    });
+  });
+
+  describe('Colour precedence', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const global = [
+      { value: 0, color: '#0000ff' },
+      { value: 100, color: '#ff0000' },
+    ];
+    const own = [
+      { value: 0, color: '#ffffff' },
+      { value: 100, color: '#000000' },
+    ];
+
+    // The line, the icon and the edit-mode dots of one row have to agree.
+    it.each<[string, Partial<EntityConfig>, string[] | string, string]>([
+      ['global thresholds when the row only sets a bound', { graph_min: 0 }, ['#0000ff', '#ff0000'], 'rgb(255, 0, 0)'],
+      ["the row's line color", { line_color: '#00ff00' }, '#00ff00', '#00ff00'],
+      [
+        "the row's thresholds",
+        { color_thresholds: own, line_color: '#00ff00' },
+        ['#ffffff', '#000000'],
+        'rgb(0, 0, 0)',
+      ],
+      ['the global line color for an empty list', { color_thresholds: [] }, '#123456', '#123456'],
+    ])('uses %s', async (_name, row, line, point) => {
+      hass.states['sensor.test'].state = '100';
+      (hass.callWS as Mock).mockResolvedValue({ 'sensor.test': [{ lu: Date.now() / 1000 - 90_000, s: '100' }] });
+      element.hass = hass;
+      element.editMode = true;
+      element.setConfig({
+        ...config,
+        color_thresholds: global,
+        line_color: '#123456',
+        entities: [{ entity: 'sensor.test', auto_icon_color: true, overwrite_graph_appearance: true, ...row }],
+      });
+      await flushFrames();
+
+      const root = element.shadowRoot!;
+      const stops = [...root.querySelectorAll('linearGradient > *')].map((stop) => stop.getAttribute('stop-color'));
+      const stroke = root.querySelector('path.graph-path')?.getAttribute('stroke');
+      expect(stops.length ? stops : stroke).toEqual(line);
+      expect(root.querySelector('ha-state-icon')?.getAttribute('style')).toBe(`color: ${point}`);
+      expect(root.querySelector('.graph-dot')?.getAttribute('fill')).toBe(point);
     });
   });
 
