@@ -39,6 +39,8 @@ const DEFAULT_POINTS_PER_HOUR = 1;
 // Matches the default the README documents. Without it the card fetched history
 // exactly once and then never again, so an unconfigured card froze forever.
 const DEFAULT_UPDATE_INTERVAL = 600;
+// Seconds to wait after a failed history request.
+const RETRY_INTERVAL = 30;
 const DEFAULT_CURVE = 'spline';
 
 // D3/Rendering constants
@@ -146,6 +148,8 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   // Sequence number of the latest history request; older responses are dropped.
   private _historyRequestSeq = 0;
   private _historyFetched = false;
+  private _lastFetchAt = 0;
+  private _lastFetchFailed = false;
   // The history-relevant slice of the config, so an unrelated edit does not
   // throw away data that is still correct.
   private _historySignature?: string;
@@ -192,21 +196,18 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
       this._historyFetched = false;
       this._history = new Map();
     }
-    this._setupUpdateInterval();
+    this._scheduleFetch();
   }
 
   connectedCallback(): void {
     super.connectedCallback();
-    this._setupUpdateInterval();
+    this._scheduleFetch();
     this._observeResize();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    if (this._timerId) {
-      clearInterval(this._timerId);
-      this._timerId = undefined;
-    }
+    clearTimeout(this._timerId);
     this._resizeObserver?.disconnect();
     this._resizeObserver = undefined;
     if (this._resizeFrame !== undefined) {
@@ -232,15 +233,21 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     this._resizeObserver.observe(this);
   }
 
-  private _setupUpdateInterval(): void {
-    if (this._timerId) clearInterval(this._timerId);
-    if (!this._config) return;
+  // Home Assistant keeps the element when the user switches views, so the wait
+  // counts from the last request, not from the moment the card is shown again.
+  private _scheduleFetch(): void {
+    clearTimeout(this._timerId);
+    // The first request for a config is made by updated().
+    if (!this._historyFetched || !this.isConnected) return;
     // An explicit 0 is the documented way to switch refreshing off; anything
     // negative is not a shorter interval but a typo, so it falls back instead.
     // A quoted YAML `"0"` means the same as a bare `0`, so coerce before both.
     const configured = coerceNumber(this._config.update_interval);
     const interval = configured === 0 ? 0 : positiveOr(configured, DEFAULT_UPDATE_INTERVAL);
-    if (interval > 0) this._timerId = window.setInterval(() => this._fetchAndStoreAllHistory(), interval * MS_IN_S);
+    const wait = this._lastFetchFailed ? RETRY_INTERVAL : interval;
+    if (wait === 0) return;
+    const due = this._lastFetchAt + wait * MS_IN_S - Date.now();
+    this._timerId = window.setTimeout(() => this._fetchAndStoreAllHistory(), Math.max(0, due));
   }
 
   public static async getConfigElement(): Promise<LovelaceCardEditor> {
@@ -1290,20 +1297,21 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     // de-duplicated first: a 60-row card used to issue 60 websocket calls for
     // what the recorder answers in one.
     // HA rejects the whole request if one id is neither a known entity nor a valid entity id,
-    // so a typo would blank every graph and, as a failed fetch, retry on every hass update.
+    // so a typo would blank every graph.
     const entityIds = [
       ...new Set(this._entities.map((conf) => conf.graph_entity || conf.entity).filter(Boolean)),
     ].filter((id) => this.hass?.states?.[id] || VALID_ENTITY_ID.test(id));
     const seq = ++this._historyRequestSeq;
+    this._lastFetchAt = Date.now();
     const history = await this._fetchHistory(entityIds);
     // A response that arrives after a newer request was started belongs to an
     // outdated window/config and must not overwrite the newer data.
     if (seq !== this._historyRequestSeq) return;
-    // A failed fetch keeps the last good data instead of blanking every graph
-    // until the next interval. It also lets the next hass update retry, so a failed first
-    // fetch does not leave the graphs blank; hass updates pace the retries.
+    // A failed fetch keeps the last good data instead of blanking every graph,
+    // and is tried again after RETRY_INTERVAL.
     if (history) this._history = history;
-    else this._historyFetched = false;
+    this._lastFetchFailed = !history;
+    this._scheduleFetch();
   }
 
   private async _fetchHistory(entityIds: string[]): Promise<HistoryMap | null> {

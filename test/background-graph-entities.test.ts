@@ -525,20 +525,24 @@ describe('BackgroundGraphEntities', () => {
       expect(internals._history.get('sensor.test')?.raw[0].value).toBe(5);
     });
 
-    it('should retry a failed first fetch on the next hass update', async () => {
+    it('should retry a failed first fetch after a pause, not on every hass update', async () => {
+      vi.useFakeTimers();
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       (hass.callWS as Mock).mockRejectedValueOnce(new Error('ws down'));
       (hass.callWS as Mock).mockResolvedValue({ 'sensor.test': [{ lu: 1_700_000_000, s: '5' }] });
       element.hass = hass;
       element.setConfig({ type: 'custom:background-graph-entities', entities: ['sensor.test'], update_interval: 0 });
-      await element.updateComplete;
-      await new Promise((r) => setTimeout(r, 0));
-      errorSpy.mockRestore();
+      await vi.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < 10; i++) {
+        hass = { ...hass, states: { 'sensor.test': { ...hass.states['sensor.test'], state: String(i) } } };
+        element.hass = hass;
+        await vi.advanceTimersByTimeAsync(1000);
+      }
       expect(hass.callWS).toHaveBeenCalledTimes(1);
 
-      element.hass = { ...hass };
-      await element.updateComplete;
-      await element.updateComplete;
+      await vi.advanceTimersByTimeAsync(20 * 1000);
+      errorSpy.mockRestore();
+      vi.useRealTimers();
 
       const history = (element as unknown as { _history: Map<string, { raw: { value: number }[] }> })._history;
       expect(hass.callWS).toHaveBeenCalledTimes(2);
@@ -639,6 +643,38 @@ describe('BackgroundGraphEntities', () => {
 
       await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
       expect((hass.callWS as Mock).mock.calls.length).toBe(before);
+    });
+
+    // Home Assistant detaches the same element when the user switches views and
+    // attaches it again later.
+    const mountWithInterval = async (seconds: number) => {
+      element.hass = hass;
+      element.setConfig({ ...config, update_interval: seconds });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hass.callWS).toHaveBeenCalledTimes(1);
+    };
+
+    it('should fetch at once when it comes back after the interval has passed', async () => {
+      await mountWithInterval(15);
+      element.remove();
+      await vi.advanceTimersByTimeAsync(25 * 1000);
+      expect(hass.callWS).toHaveBeenCalledTimes(1);
+
+      document.body.appendChild(element);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hass.callWS).toHaveBeenCalledTimes(2);
+    });
+
+    it('should only wait for the rest of the interval when it comes back earlier', async () => {
+      await mountWithInterval(15);
+      await vi.advanceTimersByTimeAsync(8 * 1000);
+      element.remove();
+      document.body.appendChild(element);
+      await vi.advanceTimersByTimeAsync(6 * 1000);
+      expect(hass.callWS).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(hass.callWS).toHaveBeenCalledTimes(2);
     });
   });
 
