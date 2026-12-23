@@ -191,6 +191,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
   private _renderRetryMap = new Map<HTMLElement, number>();
   private _resizeObserver?: ResizeObserver;
   private _resizeFrame?: number;
+  private _sortedEntities: EntityConfig[] = [];
   private _lastSortedEntityIds: string[] = [];
 
   public setConfig(config: BackgroundGraphEntitiesConfig): void {
@@ -355,14 +356,32 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     return { columns: 'full', min_columns: 6, rows: 'auto', min_rows: 1 };
   }
 
+  // `hass` is a new object on every state change in the house. Only the parts a
+  // row reads are worth a render.
+  protected shouldUpdate(changedProperties: Map<string | number | symbol, unknown>): boolean {
+    if (!changedProperties.has('hass') || changedProperties.size > 1) return true;
+    const oldHass = changedProperties.get('hass') as HomeAssistant | undefined;
+    const hass = this.hass;
+    if (!oldHass || !hass) return true;
+    return (
+      (['locale', 'language', 'localize', 'themes', 'formatEntityName'] as const).some(
+        (key) => oldHass[key] !== hass[key],
+      ) ||
+      this._entities.some((conf) =>
+        [conf.entity, conf.graph_entity, conf.extra_value_entity].some(
+          (id) => id && (oldHass.states[id] !== hass.states[id] || oldHass.entities?.[id] !== hass.entities?.[id]),
+        ),
+      )
+    );
+  }
+
   protected updated(changedProperties: Map<string | number | symbol, unknown>): void {
     if (this._config && this.hass && !this._historyFetched) {
       this._historyFetched = true; // Prevent re-fetching on every subsequent update
       this._fetchAndStoreAllHistory();
     }
 
-    const sortedEntities = this._getSortedEntities();
-    const sortedIds = sortedEntities.map((e) => e.entity);
+    const sortedIds = this._sortedEntities.map((e) => e.entity);
     const orderChanged =
       sortedIds.length !== this._lastSortedEntityIds.length ||
       sortedIds.some((id, idx) => id !== this._lastSortedEntityIds[idx]);
@@ -1425,7 +1444,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
       return html``;
     }
 
-    const sortedEntities = this._getSortedEntities();
+    this._sortedEntities = this._getSortedEntities();
     const title = this._config.title;
     const averageSuffix = this._getAverageTitleSuffix();
 
@@ -1446,7 +1465,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
             this._config.line_length === 'short' ? 'short' : ''
           }"
         >
-          ${sortedEntities.map((entity) => this._renderEntityRow(entity))}
+          ${this._sortedEntities.map((entity) => this._renderEntityRow(entity))}
         </div>
       </ha-card>
     `;

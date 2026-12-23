@@ -59,9 +59,13 @@ const setupDemos = async () => {
         const eid = serviceData.entity_id;
         if (mockHass.states[eid]) {
           const currentState = mockHass.states[eid].state;
-          mockHass.states[eid] = {
-            ...mockHass.states[eid],
-            state: currentState === 'on' ? 'off' : currentState === 'off' ? 'on' : currentState,
+          // A new `states` object, like Home Assistant: cards compare it with the previous one.
+          mockHass.states = {
+            ...mockHass.states,
+            [eid]: {
+              ...mockHass.states[eid],
+              state: currentState === 'on' ? 'off' : currentState === 'off' ? 'on' : currentState,
+            },
           };
           updateAllCards();
         }

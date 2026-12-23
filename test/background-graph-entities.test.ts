@@ -690,6 +690,52 @@ describe('BackgroundGraphEntities', () => {
     });
   });
 
+  describe('Rendering on hass updates', () => {
+    let renderSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(async () => {
+      for (const id of ['sensor.graph', 'sensor.extra', 'sensor.elsewhere']) {
+        hass.states[id] = { entity_id: id, state: '1', attributes: {} };
+      }
+      element.hass = hass;
+      element.setConfig({
+        type: 'custom:background-graph-entities',
+        entities: [{ entity: 'sensor.test', graph_entity: 'sensor.graph', extra_value_entity: 'sensor.extra' }],
+      });
+      // Let the history response arrive first: it renders too.
+      await vi.waitFor(() => expect((element as unknown as { _history: Map<string, unknown> })._history.size).toBe(1));
+      await element.updateComplete;
+      renderSpy = vi.spyOn(element as unknown as { render: () => TemplateResult }, 'render');
+    });
+
+    const update = async (changes: Partial<HomeAssistant>) => {
+      element.hass = { ...hass, ...changes };
+      await element.updateComplete;
+    };
+    const withState = (id: string) => ({ states: { ...hass.states, [id]: { ...hass.states[id], state: '2' } } });
+
+    it('should not render when only an entity it does not show changed', async () => {
+      await update(withState('sensor.elsewhere'));
+      expect(renderSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(['sensor.test', 'sensor.graph', 'sensor.extra'])('should render when %s changed', async (id) => {
+      await update(withState(id));
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, Partial<HomeAssistant>]>([
+      ['a registry entry', { entities: { 'sensor.test': { entity_id: 'sensor.test', display_precision: 2 } } }],
+      ['the locale', { locale: { language: 'de' } }],
+      ['the loaded translations', { localize: () => 'x' }],
+      ['the theme', { themes: { darkMode: true } }],
+      ['the entity names', { formatEntityName: () => 'x' }],
+    ])('should render when %s changed', async (_name, changes) => {
+      await update(changes);
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('Locale-aware durations', () => {
     it('should group the hour count the way the locale does', async () => {
       hass.locale = { language: 'de', number_format: 'decimal_comma' };
