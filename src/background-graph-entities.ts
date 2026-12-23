@@ -87,21 +87,6 @@ function canToggle(entityId: string, stateObj: HassEntity): boolean {
   return ids.some((id) => TOGGLEABLE_DOMAINS.has(id.split('.')[0]));
 }
 
-// Only `not_configured` reaches this map today. `not_found` is listed but never
-// read - _renderProblemRow branches to Home Assistant's own "Unavailable"
-// wording for it, which is what the card has always shown - and `wrong_domain`
-// and `not_numeric` cannot be produced at all, because the render path calls
-// resolveEntity() without the options that raise them. The entries stay because
-// the Record type demands one per reason; they become live the moment a caller
-// passes `domains` or `numeric`.
-const PROBLEM_MESSAGE_KEYS: Record<EntityProblem, string> = {
-  not_configured: 'no_entity',
-  not_found: 'not_found',
-  wrong_domain: 'wrong_domain',
-  unavailable: 'no_entity',
-  not_numeric: 'not_numeric',
-};
-
 // Quantities that change slowly enough to draw a smooth background line. Power,
 // current, battery and the like are left out: the card fits any numeric sensor,
 // and suggesting it for every one of them would crowd the picker. Plain
@@ -629,6 +614,13 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     return Math.min(Math.ceil(-Math.log10(abs)) + 1, MAX_FRACTION_DIGITS);
   }
 
+  // The decimals of the raw state, or undefined when the state is not a number.
+  private _inferPrecision(state: string, value: number, transformed: boolean): number | undefined {
+    if (coerceNumber(state) === undefined) return undefined;
+    const decimals = state.includes('.') ? state.length - state.indexOf('.') - 1 : 0;
+    return transformed ? Math.max(decimals, this._transformPrecisionFloor(value)) : decimals;
+  }
+
   private _getAutoIconColor(entityConfig: EntityConfig): string | undefined {
     if (!entityConfig.auto_icon_color) return undefined;
     const graphEntityId = entityConfig.graph_entity || entityConfig.entity;
@@ -810,14 +802,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
         const unitOverride = unitConfig === false ? '' : unitConfig;
         const unit = (broken ? undefined : unitOverride) ?? stateObj.attributes.unit_of_measurement ?? '';
         let precision = this.hass.entities[entityId]?.display_precision;
-        if (!broken && transform && precision === undefined && !isNaN(stateNum)) {
+        if (!broken && transform && precision === undefined) {
           // Companions normally format only with an explicit registry precision,
           // but a transformed number must be formatted (String(num) can carry
           // float artifacts) — infer from the raw state like the main value.
-          const rawDecimals = stateObj.state.includes('.')
-            ? stateObj.state.length - stateObj.state.indexOf('.') - 1
-            : 0;
-          precision = Math.max(rawDecimals, this._transformPrecisionFloor(num));
+          precision = this._inferPrecision(stateObj.state, num, true);
         }
         if (!Number.isFinite(num)) {
           // Same rule as the main value: a text state gets no unit.
@@ -846,7 +835,6 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     // Lets _renderAllGraphs resolve THIS row's config even when the same entity
     // appears in several rows (reference identity, so duplicates resolve too).
     const entityIndex = this._entities.indexOf(entityConfig);
-    const stateNum = coerceNumber(stateObj.state) ?? NaN;
     let displayValue: string;
     const isBooleanState = stateObj.state === 'on' || stateObj.state === 'off';
     const isToggleable = isBooleanState && canToggle(entityConfig.entity, stateObj);
@@ -936,24 +924,27 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
       // Prefer the entity registry's display_precision. When that isn't set,
       // infer the precision from the current state string so that max/min
       // values match the formatting users already see for `latest`.
-      let inferredPrecision =
-        !isNaN(stateNum) && stateObj.state.includes('.')
-          ? stateObj.state.length - stateObj.state.indexOf('.') - 1
-          : !isNaN(stateNum)
-            ? 0
-            : undefined;
-      if (!broken && entityConfig.value_transform && inferredPrecision !== undefined) {
-        inferredPrecision = Math.max(inferredPrecision, this._transformPrecisionFloor(effectiveNum));
-      }
-      const displayPrecision = entityDisplay?.display_precision ?? inferredPrecision;
+      const displayPrecision =
+        entityDisplay?.display_precision ??
+        this._inferPrecision(stateObj.state, effectiveNum, !broken && !!entityConfig.value_transform);
       let valueToDisplay = effectiveStateString;
-      if (!isNaN(effectiveNum) && typeof displayPrecision === 'number') {
+      if (typeof displayPrecision === 'number') {
         // Use the user's HA locale so thousands separators / decimal mark match
         // the rest of the UI, while still honoring display_precision.
         valueToDisplay = formatNumber(effectiveNum, this.hass.locale, displayPrecision);
       }
       displayValue = [valueToDisplay, unit].filter(Boolean).join(' ');
     }
+
+    const icon = entityConfig.icon
+      ? html`<ha-icon class="entity-icon" .icon=${entityConfig.icon} style=${iconStyle}></ha-icon>`
+      : html`<ha-state-icon
+          class="entity-icon"
+          .hass=${this.hass}
+          .stateObj=${stateObj}
+          .stateColor=${isTileStyle && !autoIconColor}
+          style=${iconStyle}
+        ></ha-state-icon>`;
 
     if (isTileStyle) {
       return html`
@@ -987,17 +978,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
                     }}
                     @keydown=${isToggleable ? handleKeyboardToggle : null}
                   >
-                    ${
-                      entityConfig.icon
-                        ? html`<ha-icon class="entity-icon" .icon=${entityConfig.icon} style=${iconStyle}></ha-icon>`
-                        : html`<ha-state-icon
-                            class="entity-icon"
-                            .hass=${this.hass}
-                            .stateObj=${stateObj}
-                            .stateColor=${isTileStyle && !autoIconColor}
-                            style=${iconStyle}
-                          ></ha-state-icon>`
-                    }
+                    ${icon}
                   </div>
                 `
               : ''
@@ -1027,35 +1008,19 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
         @click=${() => this._openEntityPopup(entityConfig.entity)}
         @keydown=${handleRowKeydown}
       >
-        ${
-          showIcon
-            ? entityConfig.icon
-              ? html`<ha-icon class="entity-icon" .icon=${entityConfig.icon} style=${iconStyle}></ha-icon>`
-              : html`<ha-state-icon
-                  class="entity-icon"
-                  .hass=${this.hass}
-                  .stateObj=${stateObj}
-                  .stateColor=${isTileStyle && !autoIconColor}
-                  style=${iconStyle}
-                ></ha-state-icon>`
-            : ''
-        }
+        ${showIcon ? icon : ''}
         <div class="entity-name">
           <span class="name-text" title=${rowLabel}>${rowLabel}</span>
           ${
-            isToggleable && !isTileStyle && secondaryDisplayValue
+            isToggleable && secondaryDisplayValue
               ? html`<span class="secondary-value-inline">${secondaryDisplayValue}</span>`
               : ''
           }
-          ${
-            isToggleable && !isTileStyle && extraDisplayValue
-              ? html`<span class="extra-value-inline">${extraDisplayValue}</span>`
-              : ''
-          }
+          ${isToggleable && extraDisplayValue ? html`<span class="extra-value-inline">${extraDisplayValue}</span>` : ''}
         </div>
         <div class="graph-container" data-entity-id=${entityConfig.entity} data-entity-index=${entityIndex}></div>
         ${
-          isToggleable && !isTileStyle
+          isToggleable
             ? html`
                 <div class="entity-value entity-with-toggle">
                   <!-- Toggles on change, not click: Material's switch redispatches an activation
@@ -1081,7 +1046,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
                   // Companion values sit on their own line under the main value so long
                   // labels don't stretch across the graph. A separator is only drawn
                   // between them, by CSS, when both are present.
-                  !isToggleable && (secondaryDisplayValue || extraDisplayValue)
+                  secondaryDisplayValue || extraDisplayValue
                     ? html`<span class="companion-line">
                         ${secondaryDisplayValue ? html`<span class="secondary-value">${secondaryDisplayValue}</span>` : ''}
                         ${extraDisplayValue ? html`<span class="extra-value">${extraDisplayValue}</span>` : ''}
@@ -1102,7 +1067,7 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
     const message =
       reason === 'not_found'
         ? this.hass.localize('state.default.unavailable') || localize(this.hass, UNAVAILABLE_KEY)
-        : localize(this.hass, `component.bge.card.${PROBLEM_MESSAGE_KEYS[reason]}`);
+        : localize(this.hass, 'component.bge.card.no_entity');
 
     return html`
       <div
@@ -1418,16 +1383,11 @@ export class BackgroundGraphEntities extends LitElement implements LovelaceCard 
 
       // Precision
       const entityDisplay = this.hass.entities[entityConfig.entity];
-      let inferredPrecision = stateObj.state.includes('.')
-        ? stateObj.state.length - stateObj.state.indexOf('.') - 1
-        : 0;
-      if (entityConfig.value_transform) {
-        inferredPrecision = Math.max(inferredPrecision, this._transformPrecisionFloor(effectiveNum));
-      }
-      const displayPrecision = entityDisplay?.display_precision ?? inferredPrecision;
-      if (displayPrecision !== undefined && displayPrecision > maxPrecision) {
-        maxPrecision = displayPrecision;
-      }
+      const displayPrecision =
+        entityDisplay?.display_precision ??
+        this._inferPrecision(stateObj.state, effectiveNum, !!entityConfig.value_transform) ??
+        this._transformPrecisionFloor(effectiveNum);
+      maxPrecision = Math.max(maxPrecision, displayPrecision);
     }
 
     if (count === 0) return '';
