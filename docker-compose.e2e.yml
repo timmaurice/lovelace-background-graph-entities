@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.e2e
+      args:
+        PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:?start the suite with npm run test:e2e}
     volumes:
       # Only tests and reports are mounted. Do NOT mount ./src or ./dist: the suite must
       # run against the bundle built inside the image (`RUN npm run build`), which
